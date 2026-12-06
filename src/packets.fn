@@ -74,6 +74,43 @@ struct Packetizer {
         .Ok(own Packets { data = finished(&out) count = count })
     }
 
+    // Splits MPEG transport stream packets into RTP packets (RFC 2250):
+    // as many whole 188-byte packets as fit the MTU, seven at most, which
+    // is what Wi-Fi Display receivers expect. The marker bit stays clear.
+    // `timestamp` is on the 90 kHz clock.
+    fn Transport(
+        &self,
+        stream bytes.Bytes,
+        timestamp u64
+    ) Result<own Packets, String> {
+        const size = lengthOf(stream)
+        if size == 0 || size % 188 != 0 {
+            return .Err("transport packets come in 188 bytes")
+        }
+        var each = (self.mtu - 12) / 188
+        if each > 7 {
+            each = 7
+        }
+        if each == 0 return .Err("an MTU too small for one transport packet")
+        var out = builderFor(size + size / 188 / each * 14 + 14)
+        var count u64 = 0
+        var at u64 = 0
+        while at < size {
+            var end = at + each * 188
+            if end > size {
+                end = size
+            }
+            const part = slice(stream, at, end) else reason {
+                return .Err(reason)
+            }
+            const packet = self.packet(timestamp, false, part)
+            putPacket(&out, packet)
+            count += 1
+            at = end
+        }
+        .Ok(own Packets { data = finished(&out) count = count })
+    }
+
     fn fragments(
         &self,
         &out bytes.Builder,

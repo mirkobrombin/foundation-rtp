@@ -1,10 +1,13 @@
 # rtp
 
-RTP for an H.264 video sender, for Foundation programs.
+RTP for a video sender, for Foundation programs.
 
 - `NewPacketizer` starts a stream. `Packetizer.H264` splits an access unit in Annex B form into
   packets (RFC 6184, packetization mode 1): a NAL unit that fits travels whole, a larger one in
   FU-A fragments, and the last packet carries the marker bit. Sequence numbers wrap at 65535.
+- `Packetizer.Transport` splits MPEG transport stream packets into packets (RFC 2250, payload
+  type 33): whole 188-byte packets, as many as the MTU holds and seven at most, as Wi-Fi Display
+  receivers expect.
 - `SenderReport` writes an RTCP sender report.
 - `ReadFeedback` reads an RTCP compound packet for one stream: PLI and FIR as a key-frame
   request, generic NACKs as a count of lost packets, and receiver reports as fraction lost and

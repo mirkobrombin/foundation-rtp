@@ -122,6 +122,21 @@ func check() {
 				out = append(out, payload...)
 			}
 			report(fmt.Sprintf("unit %d", index), ok && bytes.Equal(normalized(out), normalized(units[index])))
+		case "transport":
+			stream, _ := hex.DecodeString(f[1])
+			var out []byte
+			ok := len(f) == 5
+			for _, text := range f[2:] {
+				raw, _ := hex.DecodeString(text)
+				var packet rtp.Packet
+				if err := packet.Unmarshal(raw); err != nil {
+					ok = false
+					break
+				}
+				ok = ok && packet.PayloadType == 33 && !packet.Marker && packet.Timestamp == 4 && len(packet.Payload)%188 == 0 && len(packet.Payload) <= 7*188
+				out = append(out, packet.Payload...)
+			}
+			report("transport", ok && bytes.Equal(out, stream))
 		case "report":
 			raw, _ := hex.DecodeString(f[1])
 			packets, err := rtcp.Unmarshal(raw)

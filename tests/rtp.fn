@@ -37,8 +37,12 @@ fn report(lines String) void {
     }
     match target {
         Some(path): {
+            const before = match fs.ReadTextSync(path, 4194304) {
+                Ok(found): found
+                Err(reason): ""
+            }
             // A missing report fails the check that reads it.
-            discard fs.WriteTextAtomic(path, lines, 4194304)
+            discard fs.WriteTextAtomic(path, before + lines, 4194304)
         }
         None: {}
     }
@@ -83,6 +87,67 @@ test "access units become packets pion/rtp puts back together" {
     const sender = SenderReport(1592598101, ntp, 90000, 12, 3456)
     lines = lines + "report " + texts.Hex(sender) + "\n"
     report(lines)
+}
+
+fn transportStream(count u64) own bytes.Bytes {
+    var out = builderFor(count * 188)
+    var index u64 = 0
+    while index < count * 188 {
+        if index % 188 == 0 {
+            putBig(&out, 71, 1)
+        } else {
+            putBig(&out, (index * 7 + index / 188) & 255, 1)
+        }
+        index += 1
+    }
+    finished(&out)
+}
+
+test "transport packets travel seven to a datagram" {
+    const made = NewPacketizer(33, 1592598101, 65534, 1500) else reason {
+        panic(reason)
+    }
+    var packetizer = made
+    const stream = transportStream(20)
+    const asked = packetizer.Transport(stream, 4294967300)
+    const packets = asked else reason {
+        panic(reason)
+    }
+    expect(packets.Len() == 3)
+    var line = "transport " + texts.Hex(stream)
+    var joined = builderFor(20 * 188)
+    var at u64 = 0
+    while at < packets.Len() {
+        const packet = packets.At(at) else reason {
+            panic(reason)
+        }
+        expect(byteAt(packet, 0) == 128)
+        expect(byteAt(packet, 1) == 33)
+        expect(bigEndian(packet, 2, 2) == ((65534 + at) & 65535))
+        expect(bigEndian(packet, 4, 4) == 4)
+        const body = slice(packet, 12, lengthOf(packet)) else reason {
+            panic(reason)
+        }
+        put(&joined, body)
+        line = line + " " + texts.Hex(packet)
+        at += 1
+    }
+    const whole = finished(&joined)
+    expect(same(whole, stream))
+    expect(packetizer.Sequence() == 1)
+    report(line + "\n")
+    match packetizer.Transport(hexOf("4700"), 0) {
+        Ok(found): panic("took a cut transport packet")
+        Err(reason): {}
+    }
+    const small = NewPacketizer(33, 1, 0, 150) else reason {
+        panic(reason)
+    }
+    var tight = small
+    match tight.Transport(stream, 0) {
+        Ok(found): panic("packed a transport packet past the MTU")
+        Err(reason): {}
+    }
 }
 
 test "feedback is read as pion/rtcp wrote it" {
