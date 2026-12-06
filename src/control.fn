@@ -1,0 +1,148 @@
+package rtp
+
+import std.bytes
+
+// Writes an RTCP sender report without report blocks (RFC 3550, section
+// 6.4.1). `ntp` is the 64-bit NTP time the RTP `timestamp` stands for.
+fn SenderReport(
+    ssrc u64,
+    ntp u64,
+    timestamp u64,
+    packets u64,
+    octets u64
+) own bytes.Bytes {
+    var out = builderFor(28)
+    putBig(&out, 128, 1)
+    putBig(&out, 200, 1)
+    putBig(&out, 6, 2)
+    putBig(&out, ssrc & 4294967295, 4)
+    putBig(&out, ntp, 8)
+    putBig(&out, timestamp & 4294967295, 4)
+    putBig(&out, packets & 4294967295, 4)
+    putBig(&out, octets & 4294967295, 4)
+    finished(&out)
+}
+
+// What a receiver asked of a sender in one RTCP compound packet.
+struct Feedback {
+    // Tells whether a PLI or a FIR asked for a new key frame.
+    KeyFrame bool
+    // Counts the packets that generic NACKs reported lost.
+    Lost u64
+    // Holds the largest fraction lost a receiver report gave, out of 256.
+    FractionLost u64
+    // Holds the largest interarrival jitter a receiver report gave, in
+    // timestamp units.
+    Jitter u64
+}
+
+// Reads the feedback for the stream `ssrc` from an RTCP compound packet:
+// PLI and FIR (RFC 4585, RFC 5104), generic NACK and receiver reports.
+fn ReadFeedback(packet bytes.Bytes, ssrc u64) Result<Feedback, String> {
+    var found = Feedback {
+        KeyFrame = false
+        Lost = 0
+        FractionLost = 0
+        Jitter = 0
+    }
+    const size = lengthOf(packet)
+    var at u64 = 0
+    while at + 4 <= size {
+        if byteAt(packet, at) >> 6 != 2 return .Err("not an RTCP packet")
+        const count = byteAt(packet, at) & 31
+        const kind = byteAt(packet, at + 1)
+        const end = at + 4 + bigEndian(packet, at + 2, 2) * 4
+        if end > size return .Err("an RTCP packet is cut short")
+        readOne(packet, at, end, kind, count, ssrc, &found)
+        at = end
+    }
+    if at != size return .Err("an RTCP packet is cut short")
+    .Ok(found)
+}
+
+fn readOne(
+    packet bytes.Bytes,
+    at u64,
+    end u64,
+    kind u64,
+    count u64,
+    ssrc u64,
+    &found Feedback
+) void {
+    if kind == 200 {
+        readReports(packet, at + 28, end, count, ssrc, &found)
+        return
+    }
+    if kind == 201 {
+        readReports(packet, at + 8, end, count, ssrc, &found)
+        return
+    }
+    if end < at + 12 return
+    const media = bigEndian(packet, at + 8, 4)
+    if kind == 206 && count == 1 && media == ssrc {
+        found.KeyFrame = true
+        return
+    }
+    if kind == 206 && count == 4 && firNames(packet, at + 12, end, ssrc) {
+        found.KeyFrame = true
+        return
+    }
+    if kind == 205 && count == 1 && media == ssrc {
+        found.Lost += nacked(packet, at + 12, end)
+    }
+}
+
+fn firNames(packet bytes.Bytes, start u64, end u64, ssrc u64) bool {
+    var entry = start
+    while entry + 8 <= end {
+        if bigEndian(packet, entry, 4) == ssrc return true
+        entry += 8
+    }
+    false
+}
+
+fn nacked(packet bytes.Bytes, start u64, end u64) u64 {
+    var lost u64 = 0
+    var entry = start
+    while entry + 4 <= end {
+        lost += 1 + bits(bigEndian(packet, entry + 2, 2))
+        entry += 4
+    }
+    lost
+}
+
+fn readReports(
+    packet bytes.Bytes,
+    start u64,
+    end u64,
+    count u64,
+    ssrc u64,
+    &found Feedback
+) void {
+    var at = start
+    var left = count
+    while left > 0 && at + 24 <= end {
+        if bigEndian(packet, at, 4) == ssrc {
+            const fraction = byteAt(packet, at + 4)
+            const jitter = bigEndian(packet, at + 12, 4)
+            if fraction > found.FractionLost {
+                found.FractionLost = fraction
+            }
+            if jitter > found.Jitter {
+                found.Jitter = jitter
+            }
+        }
+        at += 24
+        left -= 1
+    }
+}
+
+fn bits(value u64) u64 {
+    var count u64 = 0
+    var rest = value
+    while rest > 0 {
+        count += rest & 1
+        rest = rest >> 1
+    }
+    count
+}

@@ -1,0 +1,122 @@
+package rtp
+
+import std.bytes
+import std.env
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn hexOf(value String) own bytes.Bytes {
+    const read = texts.FromHex(value) else {
+        panic("bad hex")
+    }
+    read
+}
+
+fn vectors(kind String) texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync("testdata/vectors.txt", 4194304) else {
+        return out
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, kind + " ") {
+            out.Append(text.Copy(line))
+        }
+    }
+    out
+}
+
+fn report(lines String) void {
+    const target = env.Get("RTP_REPORT") else {
+        return
+    }
+    match target {
+        Some(path): {
+            // A missing report fails the check that reads it.
+            discard fs.WriteTextAtomic(path, lines, 4194304)
+        }
+        None: {}
+    }
+}
+
+test "access units become packets pion/rtp puts back together" {
+    const made = NewPacketizer(96, 1592598101, 65530, 1200) else reason {
+        panic(reason)
+    }
+    var packetizer = made
+    const units = vectors("unit")
+    expect(units.Len() == 3)
+    var lines = ""
+    var expected u64 = 65530
+    var index = 0
+    while index < units.Len() {
+        const f = texts.Fields(units.At(index))
+        const position = u64.From(index) else {
+            panic("bad index")
+        }
+        const asked = packetizer.H264(hexOf(f.At(1)), position * 3000)
+        const packets = asked else reason {
+            panic(reason)
+        }
+        var line = "packets " + format.I32(index)
+        var at u64 = 0
+        while at < packets.Len() {
+            const packet = packets.At(at) else reason {
+                panic(reason)
+            }
+            expect(lengthOf(packet) <= 1200)
+            expect(bigEndian(packet, 2, 2) == expected)
+            expected = (expected + 1) & 65535
+            line = line + " " + texts.Hex(packet)
+            at += 1
+        }
+        lines = lines + line + "\n"
+        index += 1
+    }
+    expect(packetizer.Sequence() == expected)
+    const ntp u64 = 16222886593712344559
+    const sender = SenderReport(1592598101, ntp, 90000, 12, 3456)
+    lines = lines + "report " + texts.Hex(sender) + "\n"
+    report(lines)
+}
+
+test "feedback is read as pion/rtcp wrote it" {
+    const cases = vectors("feedback")
+    expect(cases.Len() == 6)
+    var index = 0
+    while index < cases.Len() {
+        const f = texts.Fields(cases.At(index))
+        index += 1
+        const found = ReadFeedback(hexOf(f.At(1)), 1592598101) else reason {
+            panic(reason)
+        }
+        expect(found.KeyFrame == (f.At(2) == "true"))
+        expect(format.U64(found.Lost) == f.At(3))
+        expect(format.U64(found.FractionLost) == f.At(4))
+        expect(format.U64(found.Jitter) == f.At(5))
+    }
+}
+
+test "malformed input is refused" {
+    match NewPacketizer(128, 1, 0, 1200) {
+        Ok(found): panic("took payload type 128")
+        Err(reason): {}
+    }
+    const made = NewPacketizer(96, 1, 0, 1200) else reason {
+        panic(reason)
+    }
+    var packetizer = made
+    match packetizer.H264(hexOf("0000"), 0) {
+        Ok(found): panic("packed no NAL unit")
+        Err(reason): {}
+    }
+    match ReadFeedback(hexOf("81ce0009000000015eed1e55"), 1) {
+        Ok(found): panic("read a cut packet")
+        Err(reason): {}
+    }
+}

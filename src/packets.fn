@@ -1,0 +1,216 @@
+package rtp
+
+import std.bytes
+
+// Several packets packed one after the other, each behind its 2-byte
+// length.
+struct Packets {
+    data own bytes.Bytes
+    count u64
+
+    // Returns how many packets there are.
+    fn Len(self) u64 {
+        self.count
+    }
+
+    // Returns a packet by its position.
+    fn At(self, index u64) Result<own bytes.Bytes, String> {
+        var at u64 = 0
+        var seen u64 = 0
+        const size = lengthOf(self.data)
+        while at + 2 <= size {
+            const length = bigEndian(self.data, at, 2)
+            if seen == index return slice(self.data, at + 2, at + 2 + length)
+            at += 2 + length
+            seen += 1
+        }
+        .Err("no such packet")
+    }
+}
+
+// Writes RTP packets of one stream: one payload type, one SSRC, sequence
+// numbers that follow each other.
+struct Packetizer {
+    payloadType u64
+    ssrc u64
+    sequence u64
+    mtu u64
+
+    // Returns the sequence number the next packet takes.
+    fn Sequence(self) u64 {
+        self.sequence
+    }
+
+    // Splits an H.264 access unit in Annex B form into packets (RFC 6184,
+    // packetization mode 1): a NAL unit that fits goes whole, a larger one
+    // in FU-A fragments. The last packet carries the marker bit.
+    // `timestamp` is on the 90 kHz clock.
+    fn H264(
+        &self,
+        unit bytes.Bytes,
+        timestamp u64
+    ) Result<own Packets, String> {
+        const room = self.mtu - 12
+        var out = builderFor(lengthOf(unit) + 256)
+        var count u64 = 0
+        var cursor = nalCursor { at = 0 }
+        var current = cursor.next(unit)
+        while current.found {
+            const following = cursor.next(unit)
+            const last = !following.found
+            const nal = slice(unit, current.start, current.end) else reason {
+                return .Err(reason)
+            }
+            if lengthOf(nal) <= room {
+                const packet = self.packet(timestamp, last, nal)
+                putPacket(&out, packet)
+                count += 1
+            } else {
+                count += self.fragments(&out, nal, timestamp, last)
+            }
+            current = following
+        }
+        if count == 0 return .Err("no NAL unit in the access unit")
+        .Ok(own Packets { data = finished(&out) count = count })
+    }
+
+    fn fragments(
+        &self,
+        &out bytes.Builder,
+        nal bytes.Bytes,
+        timestamp u64,
+        last bool
+    ) u64 {
+        const header = byteAt(nal, 0)
+        const indicator = (header & 224) | 28
+        const kind = header & 31
+        const size = lengthOf(nal)
+        const room = self.mtu - 14
+        var at u64 = 1
+        var count u64 = 0
+        while at < size {
+            var end = at + room
+            if end > size {
+                end = size
+            }
+            var flags = kind
+            if at == 1 {
+                flags = flags | 128
+            }
+            if end == size {
+                flags = flags | 64
+            }
+            var body = builderFor(end - at + 2)
+            putBig(&body, indicator, 1)
+            putBig(&body, flags, 1)
+            const part = slice(nal, at, end) else {
+                panic("short NAL unit")
+            }
+            put(&body, part)
+            const payload = finished(&body)
+            const packet = self.packet(timestamp, last && end == size, payload)
+            putPacket(&out, packet)
+            count += 1
+            at = end
+        }
+        count
+    }
+
+    fn packet(
+        &self,
+        timestamp u64,
+        marker bool,
+        payload bytes.Bytes
+    ) own bytes.Bytes {
+        var out = builderFor(lengthOf(payload) + 12)
+        putBig(&out, 128, 1)
+        var second = self.payloadType
+        if marker {
+            second = second | 128
+        }
+        putBig(&out, second, 1)
+        const sequence = self.sequence
+        putBig(&out, sequence, 2)
+        putBig(&out, timestamp & 4294967295, 4)
+        const ssrc = self.ssrc
+        putBig(&out, ssrc, 4)
+        put(&out, payload)
+        self.sequence = (sequence + 1) & 65535
+        finished(&out)
+    }
+}
+
+fn putPacket(&out bytes.Builder, packet bytes.Bytes) void {
+    putBig(&out, lengthOf(packet), 2)
+    put(&out, packet)
+}
+
+// Starts a stream with a payload type, an SSRC, the first sequence number
+// and the largest packet to write.
+fn NewPacketizer(
+    payloadType u64,
+    ssrc u64,
+    sequence u64,
+    mtu u64
+) Result<own Packetizer, String> {
+    if payloadType > 127 return .Err("a payload type has 7 bits")
+    if mtu < 64 || mtu > 65535 return .Err("an MTU between 64 and 65535")
+    .Ok(own Packetizer {
+        payloadType = payloadType
+        ssrc = ssrc & 4294967295
+        sequence = sequence & 65535
+        mtu = mtu
+    })
+}
+
+// Where one NAL unit lies in an Annex B stream.
+struct nalSpan {
+    found bool
+    start u64
+    end u64
+}
+
+// Walks the NAL units of an Annex B stream.
+struct nalCursor {
+    at u64
+
+    fn next(&self, data bytes.Bytes) nalSpan {
+        const size = lengthOf(data)
+        const start = startAfter(data, self.at)
+        if start >= size {
+            self.at = size
+            return nalSpan { found = false start = 0 end = 0 }
+        }
+        var end = start
+        while end < size {
+            if startCodeAt(data, end) > 0 break
+            end += 1
+        }
+        var trimmed = end
+        while trimmed > start && byteAt(data, trimmed - 1) == 0 && end < size {
+            trimmed -= 1
+        }
+        self.at = end
+        nalSpan { found = true start = start end = trimmed }
+    }
+}
+
+fn startCodeAt(data bytes.Bytes, at u64) u64 {
+    if at + 3 > lengthOf(data) return 0
+    if byteAt(data, at) != 0 || byteAt(data, at + 1) != 0 return 0
+    if byteAt(data, at + 2) == 1 return 3
+    if at + 4 > lengthOf(data) return 0
+    if byteAt(data, at + 2) == 0 && byteAt(data, at + 3) == 1 return 4
+    0
+}
+
+fn startAfter(data bytes.Bytes, from u64) u64 {
+    const size = lengthOf(data)
+    var at = from
+    while at < size {
+        const code = startCodeAt(data, at)
+        if code > 0 return at + code
+        at += 1
+    }
+    size
+}

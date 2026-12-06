@@ -1,0 +1,94 @@
+package rtp
+
+import std.bytes
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn byteAt(data bytes.Bytes, at u64) u64 {
+    const value = data.At(at) else {
+        return 0
+    }
+    value
+}
+
+fn bigEndian(data bytes.Bytes, at u64, count u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < count {
+        value = (value << 8) | byteAt(data, at + index)
+        index += 1
+    }
+    value
+}
+
+fn slice(data bytes.Bytes, start u64, end u64) Result<own bytes.Bytes, String> {
+    match data.Slice(start, end) {
+        Ok(part): .Ok(part)
+        Err(error): .Err("the message is cut short")
+    }
+}
+
+fn copied(data bytes.Bytes) own bytes.Bytes {
+    const made = data.Copy() else {
+        panic("out of memory")
+    }
+    made
+}
+
+fn same(first bytes.Bytes, second bytes.Bytes) bool {
+    const size = lengthOf(first)
+    if size != lengthOf(second) return false
+    var difference u64 = 0
+    var index u64 = 0
+    while index < size {
+        difference = difference | (byteAt(first, index) ^ byteAt(second, index))
+        index += 1
+    }
+    difference == 0
+}
+
+fn builderFor(size u64) own bytes.Builder {
+    const made = bytes.NewBuilder(size + 1) else {
+        panic("out of memory")
+    }
+    made
+}
+
+fn put(&out bytes.Builder, data bytes.Bytes) void {
+    var index u64 = 0
+    const size = lengthOf(data)
+    while index < size {
+        // The builder grows as needed.
+        discard out.WriteByte(byteAt(data, index))
+        index += 1
+    }
+}
+
+fn putBig(&out bytes.Builder, value u64, count u64) void {
+    var index = count
+    while index > 0 {
+        index -= 1
+        // The builder grows as needed.
+        discard out.WriteByte((value >> (index * 8)) & 255)
+    }
+}
+
+fn putZeros(&out bytes.Builder, count u64) void {
+    var left = count
+    while left > 0 {
+        putBig(&out, 0, 1)
+        left -= 1
+    }
+}
+
+fn finished(&out bytes.Builder) own bytes.Bytes {
+    const made = out.Finish() else {
+        panic("out of memory")
+    }
+    made
+}
